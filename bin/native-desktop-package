@@ -1,0 +1,561 @@
+#!/usr/bin/env php
+<?php
+
+/**
+ * Hosting packages for the ONLINE (web) version of a Laravel app that also ships as a NativePHP desktop app: only what a web server needs.
+ * Run it from the project folder.
+ * Never included: .env, tests, the desktop app (nativephp/, its provider and config), node_modules, local databases,
+ * logs, cached files, or the NativePHP desktop files.
+ *
+ * Usage:
+ *   php vendor/bin/native-desktop-package                 → FULL package for a new server (same as "full")
+ *   php vendor/bin/native-desktop-package full            → source + production vendor/ + built assets + storage skeleton
+ *   php vendor/bin/native-desktop-package update          → UPDATE: current uncommitted changes only
+ *   php vendor/bin/native-desktop-package update 3        → UPDATE: last 3 commits only
+ *   php vendor/bin/native-desktop-package update 3+       → UPDATE: last 3 commits + current uncommitted changes
+ *   php vendor/bin/native-desktop-package 3+              → shortcut for "update 3+" (same arguments as zip_updates.php)
+ *
+ * Optional project file desktop-package.json (project root): {"full_roots": [...], "root_files": [...], "exclude": ["path", "prefix/"], "deploy_guide": "deploy/GUIDE.md"}
+ *
+ * Options:
+ *   --build        run "npm run build" first (fresh public/build assets)
+ *   --no-vendor    full package without vendor/ (the server then runs: composer install --no-dev)
+ *   --help         this text
+ *
+ * FULL    → hosting_full_<time>.zip   Unzip into an empty site folder (see DEPLOY-AAPANEL.md inside).
+ * UPDATE  → hosting_update_<time>.zip Unzip over the live site folder; a checklist of what to run afterwards is printed.
+ *           Deleted files cannot be zipped: they are listed in _deleted_files.txt inside the zip (delete them on the server).
+ */
+const DEFAULT_ROOT_FILES = ['artisan', 'composer.json', 'composer.lock', '.env.production.example', 'README.md'];
+const DEFAULT_FULL_ROOTS = ['app', 'bootstrap', 'config', 'database', 'lang', 'public', 'resources', 'routes'];
+
+/** Folders the app writes to; shipped empty (with a .gitignore) so they exist with the right layout. */
+const STORAGE_SKELETON = [
+    'storage/app', 'storage/app/private', 'storage/app/public', 'storage/app/private/attachments', 'storage/app/private/backups',
+    'storage/app/private/branding', 'storage/app/private/livewire-tmp', 'storage/app/private/signatures', 'storage/app/private/user-photos',
+    'storage/app/backups', 'storage/framework', 'storage/framework/cache', 'storage/framework/cache/data', 'storage/framework/sessions',
+    'storage/framework/testing', 'storage/framework/views', 'storage/logs', 'bootstrap/cache',
+];
+
+$root = getcwd();
+define('NDP_ROOT', $root);
+
+// Optional per-project settings.
+$cfg = is_file('desktop-package.json') ? (json_decode((string) file_get_contents('desktop-package.json'), true) ?: []) : [];
+$fullRoots = $cfg['full_roots'] ?? DEFAULT_FULL_ROOTS;
+$rootFilesFull = $cfg['root_files'] ?? DEFAULT_ROOT_FILES;
+$extraExclude = array_map(fn ($p) => preg_replace('#^(\./)+#', '', str_replace('\\', '/', (string) $p)), $cfg['exclude'] ?? []);
+$deployGuide = $cfg['deploy_guide'] ?? 'deploy/DEPLOY-AAPANEL.md';
+
+/** Print an error and stop with a non-zero status (a bare exit("text") would exit 0, hiding the failure from scripts and CI). */
+function fail(string $message): never
+{
+    fwrite(STDERR, $message);
+    exit(1);
+}
+
+// ---------------------------------------------------------------- arguments
+$positional = [];
+$flags = [];
+foreach (array_slice($argv, 1) as $a) {
+    if (str_starts_with($a, '--')) {
+        $flags[] = $a;
+    } else {
+        $positional[] = trim($a);
+    }
+}
+if (in_array('--help', $flags, true) || in_array('-h', $argv, true) || ($positional[0] ?? '') === 'help') {
+    $src = file_get_contents(__FILE__);
+    preg_match('/\/\*\*(.*?)\*\//s', $src, $m);
+    exit(trim(preg_replace('/^\s*\* ?/m', '', $m[1] ?? ''))."\n");
+}
+
+$mode = 'full';
+$range = '';
+if (($positional[0] ?? '') !== '') {
+    if ($positional[0] === 'full') {
+        $mode = 'full';
+    } elseif ($positional[0] === 'update') {
+        $mode = 'update';
+        $range = $positional[1] ?? '';
+    } elseif (preg_match('/^\d+\+?$/', $positional[0])) { // zip_updates.php style: "3" or "3+"
+        $mode = 'update';
+        $range = $positional[0];
+    } else {
+        fail("Unknown mode \"{$positional[0]}\". Use: full | update [N|N+]   (php vendor/bin/native-desktop-package --help)\n");
+    }
+}
+$timestamp = date('Ymd_His');
+
+// ---------------------------------------------------------------- helpers
+function norm(string $p): string
+{
+    return preg_replace('#^(\./)+#', '', str_replace('\\', '/', trim($p, "\" \t\r\n")));
+}
+
+/** "name@version" of every locked package (production and dev) in a composer.lock JSON string. */
+function lockedPackages(string $lockJson): array
+{
+    $lock = json_decode($lockJson, true) ?: [];
+    $out = [];
+    foreach (array_merge($lock['packages'] ?? [], $lock['packages-dev'] ?? []) as $p) {
+        $out[] = ($p['name'] ?? '?').'@'.($p['version'] ?? '?');
+    }
+    sort($out);
+
+    return $out;
+}
+
+/** @return array{0:int,1:string} exit code and combined output */
+function run(array $cmd, ?string $cwd = null, bool $passthru = false, array $env = []): array
+{
+    $desc = $passthru ? [0 => STDIN, 1 => STDOUT, 2 => STDERR] : [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+    $proc = @proc_open($cmd, $desc, $pipes, $cwd, $env === [] ? null : array_merge(getenv(), $env));
+    if (! is_resource($proc)) {
+        return [127, 'could not start '.$cmd[0]];
+    }
+    $out = '';
+    if (! $passthru) {
+        fclose($pipes[0]);
+        $out = stream_get_contents($pipes[1]).stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+    }
+
+    return [proc_close($proc), $out];
+}
+
+/** Why a project file is NOT shipped to a web server (null = ship it). */
+function skipReason(string $p, bool $updateMode = false): ?string
+{
+    global $extraExclude;
+    foreach ($extraExclude as $x) {
+        if ($p === $x || (str_ends_with($x, '/') && str_starts_with($p, $x))) {
+            return 'excluded in desktop-package.json';
+        }
+    }
+    foreach (['.git/' => 'git', '.github/' => 'git', '.idea/' => 'editor', '.vscode/' => 'editor', 'node_modules/' => 'dev tooling',
+        'tests/' => 'tests', 'docs/' => 'docs', 'deploy/' => 'deploy files', 'vendor/' => 'dependencies (full package / composer)',
+        'storage/' => 'runtime data', 'bootstrap/cache/' => 'generated cache', 'nativephp/' => 'desktop app only'] as $prefix => $why) {
+        if (str_starts_with($p, $prefix)) {
+            return $why;
+        }
+    }
+    static $exact = [
+        '.env' => 'secrets', 'phpunit.xml' => 'tests', 'phpstan.neon' => 'dev tooling', 'pint.json' => 'dev tooling', 'package.json' => 'dev tooling',
+        'package-lock.json' => 'dev tooling', 'vite.config.js' => 'dev tooling', '.editorconfig' => 'dev tooling', '.gitattributes' => 'git',
+        '.gitignore' => 'git', '.prettierrc' => 'dev tooling', 'zip_updates.php' => 'dev script', 'zip_hosting.php' => 'dev script',
+        'config/nativephp.php' => 'desktop app only', 'app/Providers/NativeAppServiceProvider.php' => 'desktop app only',
+        'bootstrap/lan-router.php' => 'desktop app only', 'public/hot' => 'dev server', 'public/storage' => 'symlink',
+        'public/icon.png' => 'desktop app icon', 'public/icon.ico' => 'desktop app icon', 'public/icon.icns' => 'desktop app icon',
+    ];
+    if (isset($exact[$p])) {
+        return $exact[$p];
+    }
+    $base = basename($p);
+    if (str_starts_with($base, '.env') && $p !== '.env.production.example') {
+        return 'env file';
+    }
+    if (preg_match('/\.(zip|log|sqlite3?|sqlite-(wal|shm)|bak|orig|swp)$/i', $base) || in_array($base, ['.DS_Store', 'Thumbs.db'], true)) {
+        return 'local/temp file';
+    }
+    if ($updateMode && str_starts_with($p, 'public/build/')) {
+        return 'built assets (added as a set when needed)';
+    }
+
+    return null;
+}
+
+/** composer.json for the server: without the desktop app's install/dev scripts (they run node and artisan native:*). */
+function serverComposerJson(string $path): string
+{
+    $json = json_decode((string) file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+    unset($json['scripts']['native:dev']);
+    if (isset($json['scripts']['post-update-cmd'])) {
+        $json['scripts']['post-update-cmd'] = array_values(array_filter(
+            $json['scripts']['post-update-cmd'],
+            fn ($s) => ! str_contains($s, 'native') && ! str_contains($s, 'apply-overrides') && ! str_contains($s, 'desktop:'),
+        ));
+    }
+
+    return json_encode($json, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n";
+}
+
+/**
+ * Files under $dir (absolute, or relative to the project), as paths relative to $base (default: the project folder).
+ *
+ * @return list<string>
+ */
+function walk(string $dir, ?string $base = null): array
+{
+    $abs = preg_match('#^([A-Za-z]:)?[\\\\/]#', $dir) ? $dir : NDP_ROOT.'/'.$dir;
+    $base = rtrim(str_replace('\\', '/', $base ?? NDP_ROOT), '/');
+    $files = [];
+    if (! is_dir($abs)) {
+        return $files;
+    }
+    $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($abs, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::LEAVES_ONLY);
+    foreach ($it as $f) {
+        if ($f->isFile() && ! $f->isLink()) {
+            $files[] = ltrim(substr(str_replace('\\', '/', $f->getPathname()), strlen($base)), '/');
+        }
+    }
+    sort($files);
+
+    return $files;
+}
+
+/** Lexically resolve "." and ".." in a path (the target may not exist yet). */
+function normalizePath(string $path): string
+{
+    $path = str_replace('\\', '/', $path);
+    $parts = [];
+    foreach (explode('/', $path) as $segment) {
+        if ($segment === '..') {
+            array_pop($parts);
+        } elseif ($segment !== '.' && $segment !== '') {
+            $parts[] = $segment;
+        }
+    }
+
+    return (str_starts_with($path, '/') ? '/' : '').implode('/', $parts);
+}
+
+/**
+ * Composer "path" repositories with a relative url (e.g. a package still being developed in a sibling folder) are resolved
+ * from the folder composer runs in. Copy each one next to the staging folder so composer finds it there.
+ *
+ * @return list<string> the folders created (removed with the staging folder)
+ */
+function stagePathRepositories(string $composerJsonFile, string $stage): array
+{
+    $json = json_decode((string) file_get_contents($composerJsonFile), true) ?: [];
+    $made = [];
+    foreach ($json['repositories'] ?? [] as $repo) {
+        $url = $repo['url'] ?? null;
+        if (($repo['type'] ?? '') !== 'path' || ! is_string($url) || preg_match('#^([A-Za-z]:)?[\\\\/]#', $url)) {
+            continue; // not a path repository, or an absolute path that composer finds as it is
+        }
+        $source = realpath(NDP_ROOT.'/'.$url);
+        if ($source === false || ! is_dir($source)) {
+            fail("Path repository \"{$url}\" was not found (relative to the project folder).\n");
+        }
+        $target = normalizePath($stage.'/'.$url);
+        $skip = ['vendor', '.git', 'node_modules', '.phpunit.cache'];
+        $it = new RecursiveIteratorIterator(new RecursiveCallbackFilterIterator(
+            new RecursiveDirectoryIterator($source, FilesystemIterator::SKIP_DOTS),
+            fn ($f) => ! in_array($f->getFilename(), $skip, true) && ! $f->isLink(),
+        ), RecursiveIteratorIterator::LEAVES_ONLY);
+        foreach ($it as $f) {
+            $rel = ltrim(substr(str_replace('\\', '/', $f->getPathname()), strlen(str_replace('\\', '/', $source))), '/');
+            @mkdir(dirname("$target/$rel"), 0777, true);
+            copy($f->getPathname(), "$target/$rel");
+        }
+        $made[] = $target;
+    }
+
+    return $made;
+}
+
+function findComposer(): ?array
+{
+    $candidates = [];
+    if ($env = getenv('NDK_COMPOSER')) {
+        $candidates[] = $env;
+    }
+    [$code, $out] = run(PHP_OS_FAMILY === 'Windows' ? ['where', 'composer'] : ['which', 'composer']);
+    if ($code === 0) {
+        foreach (preg_split('/\R/', trim($out)) as $line) {
+            $candidates[] = trim($line);
+        }
+    }
+    $candidates[] = NDP_ROOT.'/composer.phar';
+    $candidates[] = dirname(PHP_BINARY).'/composer.phar';
+    foreach ($candidates as $c) {
+        if ($c === '') {
+            continue;
+        }
+        $phar = str_ends_with(strtolower($c), '.phar') ? $c : dirname($c).'/composer.phar'; // composer.bat sits next to composer.phar
+        if (is_file($phar)) {
+            return [PHP_BINARY, $phar];
+        }
+        if (is_file($c) && ! preg_match('/\.(bat|cmd)$/i', $c)) {
+            return [$c];
+        }
+    }
+
+    return null;
+}
+
+/** Copy a project folder (relative to the project) into $to. */
+function copyTree(string $from, string $to): void
+{
+    foreach (walk($from, NDP_ROOT.'/'.$from) as $rel) {
+        @mkdir(dirname("$to/$rel"), 0777, true);
+        copy(NDP_ROOT."/$from/$rel", "$to/$rel");
+    }
+}
+
+function removeTree(string $dir): void
+{
+    if (! is_dir($dir)) {
+        return;
+    }
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $f) {
+        $f->isDir() && ! $f->isLink() ? @rmdir($f->getPathname()) : @unlink($f->getPathname());
+    }
+    @rmdir($dir);
+}
+
+/** Remove the temporary composer folder and any path repositories copied beside it. */
+function cleanupStage(): void
+{
+    global $stage, $stageExtras;
+    foreach ($stageExtras ?? [] as $dir) {
+        removeTree($dir);
+    }
+    if ($stage) {
+        removeTree($stage);
+    }
+}
+
+function human(int $bytes): string
+{
+    return $bytes >= 1048576 ? round($bytes / 1048576, 1).' MB' : round($bytes / 1024).' KB';
+}
+
+// ---------------------------------------------------------------- shared pre-flight
+if (in_array('--build', $flags, true)) {
+    echo "Building assets (npm run build)...\n";
+    [$code] = run(PHP_OS_FAMILY === 'Windows' ? ['cmd', '/c', 'npm', 'run', 'build'] : ['npm', 'run', 'build'], $root, true);
+    $code === 0 || fail("npm run build failed.\n");
+}
+$haveBuild = is_file('public/build/manifest.json');
+
+/** @var array<string,string> $entries zip entry name => local file path (or "data:" for inline) */
+$entries = [];
+/** @var array<string,string> $inline zip entry name => contents */
+$inline = [];
+$skipped = [];
+$deleted = [];
+$notes = [];
+$stage = null;
+$stageExtras = [];
+
+// ================================================================ FULL
+if ($mode === 'full') {
+    $haveBuild || fail("public/build is missing: run \"npm run build\" first (or add --build).\n");
+    $zipName = "hosting_full_{$timestamp}.zip";
+    echo "Mode: FULL hosting package (web server only)\n";
+
+    foreach ($fullRoots as $dir) {
+        foreach (walk($dir) as $f) {
+            $why = skipReason($f);
+            if ($why === null) {
+                $entries[$f] = $f;
+            } else {
+                $skipped[$why][] = $f;
+            }
+        }
+    }
+    foreach ($rootFilesFull as $f) {
+        if (! is_file($f)) {
+            fwrite(STDERR, "WARNING: {$f} not found, skipped.\n");
+
+            continue;
+        }
+        $f === 'composer.json' ? $inline[$f] = serverComposerJson($f) : $entries[$f] = $f;
+    }
+    if (is_file($deployGuide)) {
+        $entries[basename($deployGuide)] = $deployGuide;
+    }
+    foreach (STORAGE_SKELETON as $dir) {
+        $inline["{$dir}/.gitignore"] = "*\n!.gitignore\n";
+    }
+
+    if (! in_array('--no-vendor', $flags, true)) {
+        $composer = findComposer() ?? fail("Composer was not found. Install it, set GMS_COMPOSER=/path/to/composer(.phar), or use --no-vendor.\n");
+        $stage = sys_get_temp_dir().DIRECTORY_SEPARATOR.'gms_vendor_'.$timestamp;
+        @mkdir($stage, 0777, true);
+        echo "Installing production dependencies (composer install --no-dev) in a temporary folder...\n";
+        file_put_contents("$stage/composer.json", serverComposerJson('composer.json'));
+        copy('composer.lock', "$stage/composer.lock");
+        copyTree('app', "$stage/app");        // needed so the optimised autoloader sees the project's classes
+        copyTree('database', "$stage/database");
+        $stageExtras = stagePathRepositories('composer.json', $stage);
+        if ($stageExtras !== []) {
+            $notes[] = 'composer.json uses a path repository ('.implode(', ', array_map('basename', $stageExtras)).'): its code is copied into this package\'s vendor/, so no composer install is needed on the server. '
+                .'Running composer install there would fail (the sibling folder does not exist); switch to a Git/Packagist source first if you want that.';
+        }
+        // COMPOSER_MIRROR_PATH_REPOS: copy path repositories into vendor/ instead of symlinking them (a symlink would not travel in a zip).
+        [$code] = run([...$composer, 'install', '--no-dev', '--no-scripts', '--prefer-dist', '--optimize-autoloader', '--no-interaction', '--no-progress'], $stage, true, ['COMPOSER_MIRROR_PATH_REPOS' => '1']);
+        if ($code !== 0 || ! is_file("$stage/vendor/autoload.php")) {
+            cleanupStage();
+            fail("composer install failed; no package was created.\n");
+        }
+        foreach (walk("$stage/vendor", $stage) as $rel) {
+            $entries[$rel] = "$stage/$rel";
+        }
+    } else {
+        $notes[] = 'No vendor/ in this package: on the server run  composer install --no-dev --optimize-autoloader';
+    }
+
+    // Livewire's script as a real file (what "php artisan livewire:publish --assets" copies). aaPanel's Nginx answers 404
+    // for every missing .js URL, so Livewire's route-served script would never load and every page would stay dead.
+    $livewireDist = ($stage ? "$stage/vendor" : 'vendor').'/livewire/livewire/dist';
+    foreach (is_dir($livewireDist) ? scandir($livewireDist) : [] as $file) {
+        if (is_file("$livewireDist/$file") && ! str_ends_with($file, '.map')) {
+            $entries["public/vendor/livewire/{$file}"] = "$livewireDist/$file";
+        }
+    }
+    isset($entries['public/vendor/livewire/livewire.js']) || fwrite(STDERR, "WARNING: could not add public/vendor/livewire (Livewire's dist folder was not found); run \"php artisan livewire:publish --assets\" on the server.\n");
+}
+
+// ================================================================ UPDATE
+if ($mode === 'update') {
+    $includeCurrent = str_ends_with($range, '+');
+    $commits = $includeCurrent ? (int) rtrim($range, '+') : (ctype_digit($range) ? (int) $range : 0);
+    $zipName = $commits > 0
+        ? ($includeCurrent ? "hosting_update_commits{$commits}_plus_changes_{$timestamp}.zip" : "hosting_update_commits{$commits}_{$timestamp}.zip")
+        : "hosting_update_{$timestamp}.zip";
+    echo 'Mode: UPDATE for a live host — '.($commits > 0 ? "last {$commits} commit(s)".($includeCurrent ? ' + current changes' : '') : 'current uncommitted changes')."\n";
+
+    $changed = [];   // path => true
+    $removed = [];   // path => true
+    if ($commits > 0) {
+        [$code, $out] = run(['git', '-c', 'core.quotepath=off', 'diff', '--name-status', '--no-renames', '-z', "HEAD~{$commits}", 'HEAD']);
+        $code === 0 || fail("Error: could not read the last {$commits} commit(s). Make sure the repository has that many.\n");
+        $parts = explode("\0", rtrim($out, "\0"));
+        for ($i = 0; $i + 1 < count($parts); $i += 2) {
+            $path = norm($parts[$i + 1]);
+            $parts[$i] === 'D' ? $removed[$path] = true : $changed[$path] = true;
+        }
+    }
+    if ($commits === 0 || $includeCurrent) {
+        [$code, $out] = run(['git', '-c', 'core.quotepath=off', 'status', '--porcelain=v1', '-z', '-uall', '--no-renames']);
+        $code === 0 || fail("Error: git status failed. Is git installed and is this a repository?\n");
+        foreach (array_filter(explode("\0", $out), 'strlen') as $line) {
+            $status = substr($line, 0, 2);
+            $path = norm(substr($line, 3));
+            str_contains($status, 'D') ? $removed[$path] = true : $changed[$path] = true;
+        }
+    }
+
+    foreach (array_keys($changed) as $f) {
+        if (! is_file($f)) {
+            $removed[$f] = true;     // changed in a commit but gone now
+
+            continue;
+        }
+        $why = skipReason($f, true);
+        if ($why === null) {
+            $entries[$f] = $f;
+        } else {
+            $skipped[$why][] = $f;
+        }
+    }
+    foreach (array_keys($removed) as $f) {
+        if (is_file($f)) {
+            continue;                // deleted in one commit, re-added later
+        }
+        if (skipReason($f, true) === null) {
+            $deleted[] = $f;
+        }
+    }
+    sort($deleted);
+
+    $touches = fn (string $prefix) => (bool) array_filter(array_keys($entries), fn ($e) => str_starts_with($e, $prefix));
+    if (isset($changed['composer.json'])) {
+        unset($entries['composer.json']);
+        $inline['composer.json'] = serverComposerJson('composer.json');
+    }
+
+    // composer.lock also changes when only its hash is refreshed; vendor/ matters only if the locked packages differ.
+    $changesServerDeps = false;
+    if (isset($changed['composer.lock']) && is_file('composer.lock')) {
+        [$code, $oldLock] = run(['git', 'show', ($commits > 0 ? "HEAD~{$commits}" : 'HEAD').':composer.lock']);
+        $changesServerDeps = $code !== 0 || lockedPackages($oldLock) !== lockedPackages((string) file_get_contents('composer.lock'));
+    }
+    if ($changesServerDeps) {
+        $notes[] = 'DEPENDENCIES CHANGED: this update does not contain vendor/. On the server run  composer install --no-dev --optimize-autoloader  (or upload a fresh full package).';
+    }
+
+    // Tailwind/Vite output is generated from resources/ (views, css, js): ship the whole built set when they changed.
+    if ($touches('resources/') || isset($changed['vite.config.js']) || isset($changed['package.json'])) {
+        if ($haveBuild) {
+            foreach (walk('public/build') as $f) {
+                $entries[$f] = $f;
+            }
+            $notes[] = 'Built assets (public/build) are included because views/CSS/JS changed. Run  npm run build  first if you have not built since your last edit (or use --build).';
+        } else {
+            $notes[] = 'resources/ changed but public/build is missing: run  npm run build  and repackage, otherwise pages may miss styles.';
+        }
+    }
+    if ($touches('database/migrations/')) {
+        $notes[] = 'New migrations: run  php artisan migrate --force  on the server (back up the database first).';
+    }
+}
+
+// ---------------------------------------------------------------- nothing to do?
+if ($entries === [] && $inline === [] && $deleted === []) {
+    exit("No files to archive.\n");
+}
+
+// ---------------------------------------------------------------- safety net: never ship these
+$forbidden = '#^(\.env(\.(?!production\.example$).*)?$|tests/|nativephp/|node_modules/|\.git/|deploy/|docs/|bootstrap/lan-router\.php$|config/nativephp\.php$|app/Providers/NativeAppServiceProvider\.php$|.*\.sqlite)#i';
+foreach (array_merge(array_keys($entries), array_keys($inline)) as $name) {
+    if (preg_match($forbidden, $name)) {
+        cleanupStage();
+        fail("Refusing to package \"{$name}\": it must never go to a web server (internal check).\n");
+    }
+}
+
+// ---------------------------------------------------------------- write the zip
+$total = count($entries) + count($inline);
+echo "Archiving {$total} file(s) into {$zipName}...\n";
+@unlink($zipName);
+$zip = new ZipArchive;
+$zip->open($zipName, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true || fail("Error: could not create the ZIP file.\n");
+ksort($entries);
+foreach ($entries as $name => $path) {
+    $zip->addFile($path, $name);
+}
+foreach ($inline as $name => $content) {
+    $zip->addFromString($name, $content);
+}
+if ($deleted !== []) {
+    $zip->addFromString('_deleted_files.txt', "Delete these files from the live site (they were removed in the project):\n".implode("\n", $deleted)."\n");
+}
+$zip->close();
+cleanupStage();
+
+// ---------------------------------------------------------------- report
+echo "\nCreated {$zipName} (".human((int) filesize($zipName)).', '.$total." files)\n";
+if ($mode === 'update') {
+    echo "\nFiles in this update:\n";
+    foreach (array_keys($entries) as $f) {
+        if (! str_starts_with($f, 'public/build/')) {
+            echo "  + {$f}\n";
+        }
+    }
+    foreach (array_keys($inline) as $f) {
+        echo "  + {$f}  (server-safe version)\n";
+    }
+    $builtCount = count(array_filter(array_keys($entries), fn ($e) => str_starts_with($e, 'public/build/')));
+    if ($builtCount > 0) {
+        echo "  + public/build/ ({$builtCount} files)\n";
+    }
+    foreach ($deleted as $f) {
+        echo "  - {$f}  (delete on the server; listed in _deleted_files.txt)\n";
+    }
+}
+if ($skipped !== []) {
+    $count = array_sum(array_map('count', $skipped));
+    echo "\nLeft out ({$count} file(s), not needed on a web server): ".implode(', ', array_map(fn ($why, $list) => count($list).' '.$why, array_keys($skipped), $skipped))."\n";
+}
+foreach ($notes as $n) {
+    echo "\nNOTE: {$n}\n";
+}
+echo "\n".($mode === 'full'
+    ? "Next: follow the deploy guide inside the zip (database, .env from .env.production.example, permissions, cron).\n"
+    : "After uploading and unzipping over the live site, run on the server:\n  php artisan optimize:clear && php artisan config:cache && php artisan route:cache && php artisan view:cache && php artisan event:cache\n  (and the migrate / composer steps above if they were listed)\n");

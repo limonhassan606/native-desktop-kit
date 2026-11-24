@@ -1,0 +1,53 @@
+{
+    "name": "limonhassan606/native-desktop-kit",
+    "description": "Everything a Laravel app needs around NativePHP Desktop: loaded only where it belongs (never on a web server), live window icon and title, tray, network access for other devices, QR codes without PHP extensions, and hosting packages.",
+    "type": "library",
+    "license": "proprietary",
+    "keywords": ["laravel", "nativephp", "desktop", "electron"],
+    "require": {
+        "php": "^8.3",
+        "bacon/bacon-qr-code": "^3.0",
+        "illuminate/console": "^11.0|^12.0|^13.0",
+        "illuminate/support": "^11.0|^12.0|^13.0",
+        "nativephp/desktop": "^2.5"
+    },
+    "require-dev": {
+        "laravel/pint": "^1.0",
+        "orchestra/testbench": "^9.0|^10.0|^11.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Limon\\NativeDesktopKit\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Limon\\NativeDesktopKit\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/native-desktop-package"
+    ],
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Limon\\NativeDesktopKit\\NativeDesktopKitServiceProvider"
+            ],
+            "dont-discover": [
+                "nativephp/desktop"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "vendor/bin/phpunit",
+        "format": "vendor/bin/pint"
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": false
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

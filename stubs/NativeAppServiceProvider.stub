@@ -1,0 +1,39 @@
+<?php
+
+namespace App\Providers;
+
+use Limon\NativeDesktopKit\Branding\NativeBranding;
+use Limon\NativeDesktopKit\LanServer;
+use Native\Desktop\Contracts\ProvidesPhpIni;
+use Native\Desktop\Facades\Window;
+
+class NativeAppServiceProvider implements ProvidesPhpIni
+{
+    /**
+     * Executed once the native application has been booted.
+     */
+    public function boot(): void
+    {
+        // Let other devices on the same network open the app in a browser (remove this line to switch it off).
+        LanServer::start();
+
+        Window::open()
+            ->title(config('app.name'))
+            ->width(1280)
+            ->height(800)
+            ->minWidth(900)
+            ->minHeight(600);
+
+        // Window icon and title follow your BrandingSource (bind one in a service provider; the default is config('app.name')).
+        NativeBranding::sync();
+    }
+
+    /**
+     * Return an array of php.ini directives to be set.
+     */
+    public function phpIni(): array
+    {
+        return [
+        ];
+    }
+}
