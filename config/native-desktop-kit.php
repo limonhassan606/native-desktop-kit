@@ -19,6 +19,8 @@ return [
     'tunnel' => [
         /* Full paths of the tunnel programs when they are not on PATH (null = look them up). */
         'binaries' => ['cloudflared' => null, 'ngrok' => null],
+        /* Extra folders searched after PATH (null = the usual install folders of the OS; [] = none). */
+        'search_dirs' => null,
         /* Local port where cloudflared reports its status (used to discover the public address). */
         'cloudflared_metrics_port' => (int) env('NATIVE_TUNNEL_METRICS_PORT', 49312),
         /* ngrok's local inspection API. */

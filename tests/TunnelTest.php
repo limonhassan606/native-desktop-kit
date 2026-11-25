@@ -16,7 +16,7 @@ class TunnelTest extends TestCase
         parent::setUp();
         $this->dir = sys_get_temp_dir().'/ndk-tunnel-'.uniqid();
         mkdir($this->dir);
-        config(['native-desktop-kit.tunnel.binaries' => ['cloudflared' => null, 'ngrok' => null]]);
+        config(['native-desktop-kit.tunnel.binaries' => ['cloudflared' => null, 'ngrok' => null], 'native-desktop-kit.tunnel.search_dirs' => []]);
         @unlink(storage_path('app/native-desktop-kit/tunnel.json'));
     }
 

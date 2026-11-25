@@ -101,9 +101,13 @@ final class Tunnel
             return $configured;
         }
 
-        return self::find($program, PHP_OS_FAMILY === 'Windows'
+        // Usual install folders (a program installed while the app runs is not on its PATH yet); config can replace the list.
+        $dirs = config('native-desktop-kit.tunnel.search_dirs');
+        $dirs ??= PHP_OS_FAMILY === 'Windows'
             ? [(string) getenv('ProgramFiles').'\\cloudflared', (string) getenv('ProgramFiles(x86)').'\\cloudflared', (string) getenv('LOCALAPPDATA').'\\Microsoft\\WinGet\\Links']
-            : ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin']);
+            : ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin'];
+
+        return self::find($program, $dirs);
     }
 
     /** First executable called $name on PATH or in $extraDirs. */
