@@ -70,6 +70,24 @@ Qr::svg('http://192.168.0.166:8800', 132);
 
 Nothing here ever throws: outside the desktop app (or if the shell is unreachable) the calls simply return. Keep the *settings screen* in your app; it is UI and storage specific. Show it only when `Desktop::running()` and only to requests from this computer (`request()->ip()` is `127.0.0.1`), otherwise a phone on the network could change the host's startup options.
 
+## Remote access (tunnel)
+
+`Tunnel` publishes the network listener on a public https address with a tunnel program that runs beside the app, so it can be opened from outside the local network. The programs are not bundled: install `cloudflared` and/or `ngrok` once (or set `native-desktop-kit.tunnel.binaries`).
+
+```php
+use Limon\NativeDesktopKit\{LanServer, Tunnel};
+
+LanServer::start(8800, '127.0.0.1');            // listener for the tunnel only (use 0.0.0.0 to also serve the LAN)
+Tunnel::start('cloudflare', 8800);               // quick tunnel: free, no account, random address per start
+Tunnel::start('cloudflare_token', 8800, ['token' => $t, 'public_url' => 'garage.example.com']);  // named tunnel, fixed address
+Tunnel::start('ngrok', 8800, ['token' => $t, 'domain' => 'optional.ngrok.app']);
+
+Tunnel::status();   // ['provider', 'running', 'url', 'installed' => ['cloudflared' => bool, 'ngrok' => bool]]
+Tunnel::stop();
+```
+
+Tokens go to the program through its environment, never the command line. A public tunnel exposes the whole app: put a strong login (ideally Cloudflare Access) in front of it, and have the app trust the tunnel's proxy headers so https links work. Tailscale is not wrapped: it is a private network, not a public tunnel.
+
 ## Electron patches
 
 NativePHP re-mirrors its Electron project on `composer update`, which would erase customisations. `desktop:patch` re-applies them idempotently (the installer adds it to `post-update-cmd`, after `native:install`):
