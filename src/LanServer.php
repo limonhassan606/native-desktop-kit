@@ -13,12 +13,13 @@ final class LanServer
 {
     public const ALIAS = 'lan-server';
 
-    public static function start(?int $port = null): void
+    /** @param  string  $host  "0.0.0.0" = reachable from the network; "127.0.0.1" = this computer only (e.g. just for a tunnel) */
+    public static function start(?int $port = null, string $host = '0.0.0.0'): void
     {
         $port ??= (int) config('native-desktop-kit.lan.port', 8800);
 
         Desktop::guard(fn () => ChildProcess::php(
-            ['-S', '0.0.0.0:'.$port, '-t', public_path(), self::router()],
+            ['-S', $host.':'.$port, '-t', public_path(), self::router()],
             alias: self::ALIAS,
             persistent: true,
         ));

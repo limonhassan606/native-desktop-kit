@@ -16,6 +16,15 @@ return [
     /* Edge length of the square PNG built from the logo (Windows icons go up to 256). */
     'icon_size' => 256,
 
+    'tunnel' => [
+        /* Full paths of the tunnel programs when they are not on PATH (null = look them up). */
+        'binaries' => ['cloudflared' => null, 'ngrok' => null],
+        /* Local port where cloudflared reports its status (used to discover the public address). */
+        'cloudflared_metrics_port' => (int) env('NATIVE_TUNNEL_METRICS_PORT', 49312),
+        /* ngrok's local inspection API. */
+        'ngrok_api' => env('NATIVE_NGROK_API', 'http://127.0.0.1:4040'),
+    ],
+
     'lan' => [
         /* Default port of the listener that lets other devices on the network open the app. */
         'port' => (int) env('NATIVE_LAN_PORT', 8800),
