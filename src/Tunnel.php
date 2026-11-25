@@ -82,14 +82,15 @@ final class Tunnel
         $state = self::recall();
         $provider = $state['provider'] ?? null;
         $installed = ['cloudflared' => self::binary('cloudflared') !== null, 'ngrok' => self::binary('ngrok') !== null];
+        $install = self::installState();
 
         if ($provider === null) {
-            return ['provider' => null, 'running' => false, 'url' => null, 'installed' => $installed];
+            return ['provider' => null, 'running' => false, 'url' => null, 'installed' => $installed, 'install' => $install];
         }
 
         [$running, $url] = $provider === 'ngrok' ? self::askNgrok() : self::askCloudflared($provider, $state['public_url'] ?? '');
 
-        return ['provider' => $provider, 'running' => $running, 'url' => $url, 'installed' => $installed];
+        return ['provider' => $provider, 'running' => $running, 'url' => $url, 'installed' => $installed, 'install' => $install];
     }
 
     /** Full path of a tunnel program: the configured path, else the first match on PATH or in a usual install folder. */
@@ -100,15 +101,19 @@ final class Tunnel
             return $configured;
         }
 
-        $names = PHP_OS_FAMILY === 'Windows' ? ["{$program}.exe", "{$program}.cmd", "{$program}.bat"] : [$program];
-        $dirs = array_filter(explode(PATH_SEPARATOR, (string) getenv('PATH')));
-        $dirs = array_merge($dirs, PHP_OS_FAMILY === 'Windows'
+        return self::find($program, PHP_OS_FAMILY === 'Windows'
             ? [(string) getenv('ProgramFiles').'\\cloudflared', (string) getenv('ProgramFiles(x86)').'\\cloudflared', (string) getenv('LOCALAPPDATA').'\\Microsoft\\WinGet\\Links']
             : ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin']);
+    }
+
+    /** First executable called $name on PATH or in $extraDirs. */
+    private static function find(string $name, array $extraDirs = []): ?string
+    {
+        $dirs = array_merge(array_filter(explode(PATH_SEPARATOR, (string) getenv('PATH'))), $extraDirs);
 
         foreach ($dirs as $dir) {
-            foreach ($names as $name) {
-                $path = rtrim($dir, '/\\').DIRECTORY_SEPARATOR.$name;
+            foreach ([$name, "{$name}.exe", "{$name}.cmd", "{$name}.bat"] as $file) {
+                $path = rtrim($dir, '/\\').DIRECTORY_SEPARATOR.$file;
                 if (is_file($path)) {
                     return $path;
                 }
@@ -117,6 +122,125 @@ final class Tunnel
 
         return null;
     }
+
+    /**
+     * How the tunnel program can be installed on this computer.
+     *  winget (Windows) and brew (macOS) are run for the user; Linux and ngrok are copy-and-run / download instructions
+     *  because their official routes need sudo or an account.
+     *
+     * @return array{method: string, cmd: ?list<string>, manual: string} method = winget | brew | manual
+     */
+    public static function installPlan(string $program = 'cloudflared'): array
+    {
+        $os = (string) config('native-desktop-kit.tunnel.os', PHP_OS_FAMILY);
+
+        if ($program !== 'cloudflared') {
+            return ['method' => 'manual', 'cmd' => null, 'manual' => self::DOWNLOAD[$program] ?? ''];
+        }
+
+        if ($os === 'Windows') {
+            $winget = self::find('winget');
+
+            return [
+                'method' => $winget ? 'winget' : 'manual',
+                'cmd' => $winget ? [$winget, 'install', '--id', 'Cloudflare.cloudflared', '-e', '--silent', '--accept-source-agreements', '--accept-package-agreements'] : null,
+                'manual' => 'winget install Cloudflare.cloudflared',
+            ];
+        }
+
+        if ($os === 'Darwin') {
+            $brew = self::find('brew', ['/opt/homebrew/bin', '/usr/local/bin']);
+
+            return ['method' => $brew ? 'brew' : 'manual', 'cmd' => $brew ? [$brew, 'install', 'cloudflared'] : null, 'manual' => 'brew install cloudflared'];
+        }
+
+        $arch = match (strtolower(php_uname('m'))) {
+            'aarch64', 'arm64' => 'arm64',
+            'armv7l', 'armv6l', 'arm' => 'arm',
+            'i386', 'i686' => '386',
+            default => 'amd64',
+        };
+
+        return ['method' => 'manual', 'cmd' => null, 'manual' => "curl -L --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{$arch}.deb && sudo dpkg -i cloudflared.deb"];
+    }
+
+    /**
+     * Install cloudflared in the background (the package manager may show its own prompt, e.g. Windows' admin approval).
+     * Follow it with status()['install'] and status()['installed']['cloudflared'].
+     *
+     * @return array{ok: bool, error: ?string}
+     */
+    public static function install(): array
+    {
+        if (! Desktop::running()) {
+            return self::failure('Installing only works inside the desktop app.');
+        }
+        if (self::binary('cloudflared') !== null) {
+            return ['ok' => true, 'error' => null];
+        }
+        if (self::installState()['state'] === 'installing') {
+            return ['ok' => true, 'error' => null];
+        }
+
+        $plan = self::installPlan('cloudflared');
+        if ($plan['cmd'] === null) {
+            return self::failure('It cannot be installed from here. Run this in a terminal: '.$plan['manual']);
+        }
+
+        $dir = dirname(self::installFile());
+        @mkdir($dir, 0775, true);
+        $exit = self::installExitFile();
+        @unlink($exit);
+
+        // A small script keeps quoting simple and records the installer's exit code, so a failure can be reported.
+        $windows = DIRECTORY_SEPARATOR === '\\';
+        $script = $dir.'/install-cloudflared'.($windows ? '.cmd' : '.sh');
+        if ($windows) {
+            $line = 'call '.implode(' ', array_map(fn ($a) => '"'.$a.'"', $plan['cmd'])); // call: a .cmd shim must hand control back
+            $body = "@echo off\r\n{$line}\r\nif errorlevel 1 (>\"{$exit}\" echo 1) else (>\"{$exit}\" echo 0)\r\n";
+            $cmd = ['cmd', '/c', $script];
+        } else {
+            $line = implode(' ', array_map('escapeshellarg', $plan['cmd']));
+            $body = "#!/bin/sh\n{$line}\necho \$? > ".escapeshellarg($exit)."\n";
+            $cmd = ['sh', $script];
+        }
+        file_put_contents($script, $body);
+        @file_put_contents(self::installFile(), json_encode(['started_at' => time()]));
+
+        Desktop::guard(fn () => ChildProcess::start($cmd, 'tunnel-installer'));
+
+        return ['ok' => true, 'error' => null];
+    }
+
+    /** @return array{state: string, error: ?string} state = idle | installing | failed */
+    public static function installState(): array
+    {
+        if (self::binary('cloudflared') !== null) {
+            @unlink(self::installFile());
+            @unlink(self::installExitFile());
+
+            return ['state' => 'idle', 'error' => null];
+        }
+
+        $started = json_decode((string) @file_get_contents(self::installFile()), true)['started_at'] ?? null;
+        if ($started === null) {
+            return ['state' => 'idle', 'error' => null];
+        }
+
+        $exit = @file_get_contents(self::installExitFile());
+        if ($exit !== false) {
+            $code = (int) trim($exit);
+
+            return ['state' => 'failed', 'error' => $code === 0
+                ? 'The installer finished but cloudflared was not found. Restart the app and try again.'
+                : "The installer stopped with code {$code}."];
+        }
+
+        return time() - (int) $started > 900
+            ? ['state' => 'failed', 'error' => 'The installer did not finish in time.']
+            : ['state' => 'installing', 'error' => null];
+    }
+
 
     /**
      * @return array{0: list<string>, 1: array<string, string>} command line and environment. Secrets travel in the
@@ -199,6 +323,16 @@ final class Tunnel
     private static function failure(string $message): array
     {
         return ['ok' => false, 'error' => $message];
+    }
+
+    private static function installFile(): string
+    {
+        return storage_path('app/native-desktop-kit/installer.json');
+    }
+
+    private static function installExitFile(): string
+    {
+        return storage_path('app/native-desktop-kit/installer.exit');
     }
 
     private static function stateFile(): string

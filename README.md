@@ -88,6 +88,8 @@ Tunnel::stop();
 
 Tokens go to the program through its environment, never the command line. A public tunnel exposes the whole app: put a strong login (ideally Cloudflare Access) in front of it, and have the app trust the tunnel's proxy headers so https links work. Tailscale is not wrapped: it is a private network, not a public tunnel.
 
+Installing the tunnel program: `Tunnel::installPlan()` says how (winget on Windows, Homebrew on macOS, a copy-and-run command on Linux, a download link for ngrok), and `Tunnel::install()` runs the package manager in the background for cloudflared (Windows may show its own admin prompt). Follow it with `Tunnel::status()['install']` (`idle` / `installing` / `failed` plus an error) and `['installed']['cloudflared']`.
+
 ## Electron patches
 
 NativePHP re-mirrors its Electron project on `composer update`, which would erase customisations. `desktop:patch` re-applies them idempotently (the installer adds it to `post-update-cmd`, after `native:install`):

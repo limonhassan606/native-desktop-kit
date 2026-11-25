@@ -196,4 +196,124 @@ class TunnelTest extends TestCase
 
         $this->assertShellCalled('child-process/start-php', fn (Request $r) => in_array('127.0.0.1:8801', (array) $r['cmd'], true));
     }
+    private function installerFiles(): array
+    {
+        return array_map(fn ($f) => storage_path('app/native-desktop-kit/'.$f), ['installer.json', 'installer.exit', 'install-cloudflared.cmd', 'install-cloudflared.sh']);
+    }
+
+    private function cleanInstaller(): void
+    {
+        foreach ($this->installerFiles() as $f) {
+            @unlink($f);
+        }
+    }
+
+    /** A PATH that holds only the given fake programs. */
+    private function pathWith(string ...$programs): void
+    {
+        foreach ($programs as $p) {
+            file_put_contents($this->dir.'/'.$p, '#!/bin/sh');
+        }
+        putenv('PATH='.$this->dir);
+    }
+
+    public function test_windows_installs_through_winget_and_macos_through_brew(): void
+    {
+        $this->pathWith('winget', 'brew');
+        config(['native-desktop-kit.tunnel.os' => 'Windows']);
+        $plan = Tunnel::installPlan();
+        $this->assertSame('winget', $plan['method']);
+        $this->assertSame(['install', '--id', 'Cloudflare.cloudflared', '-e', '--silent', '--accept-source-agreements', '--accept-package-agreements'], array_slice($plan['cmd'], 1));
+
+        config(['native-desktop-kit.tunnel.os' => 'Darwin']);
+        $plan = Tunnel::installPlan();
+        $this->assertSame('brew', $plan['method']);
+        $this->assertSame(['install', 'cloudflared'], array_slice($plan['cmd'], 1));
+    }
+
+    public function test_without_the_package_manager_or_on_linux_the_command_is_given_to_copy(): void
+    {
+        $this->pathWith(); // nothing available
+        config(['native-desktop-kit.tunnel.os' => 'Windows']);
+        $this->assertSame(['manual', null, 'winget install Cloudflare.cloudflared'], array_values(Tunnel::installPlan()));
+
+        config(['native-desktop-kit.tunnel.os' => 'Darwin']);
+        $this->assertSame('brew install cloudflared', Tunnel::installPlan()['manual']);
+
+        config(['native-desktop-kit.tunnel.os' => 'Linux']);
+        $plan = Tunnel::installPlan();
+        $this->assertSame('manual', $plan['method']);
+        $this->assertNull($plan['cmd']);
+        $this->assertMatchesRegularExpression('#^curl -L --output cloudflared\.deb https://github\.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-(amd64|arm64|arm|386)\.deb && sudo dpkg -i cloudflared\.deb$#', $plan['manual']);
+
+        $this->assertSame('manual', Tunnel::installPlan('ngrok')['method']);
+        $this->assertStringContainsString('ngrok.com', Tunnel::installPlan('ngrok')['manual']);
+    }
+
+    public function test_install_runs_the_package_manager_in_the_background_and_reports_progress(): void
+    {
+        $this->asDesktopApp();
+        $this->cleanInstaller();
+        $this->pathWith('winget');
+        config(['native-desktop-kit.tunnel.os' => 'Windows']);
+
+        $this->assertTrue(Tunnel::install()['ok']);
+
+        $this->assertShellCalled('child-process/start', fn (Request $r) => $r['alias'] === 'tunnel-installer' && $r['persistent'] === false);
+        $script = (string) file_get_contents(collect($this->installerFiles())->first(fn ($f) => str_contains($f, 'install-cloudflared') && is_file($f)));
+        $this->assertStringContainsString('Cloudflare.cloudflared', $script);
+        $this->assertSame('installing', Tunnel::status()['install']['state']);
+
+        // A second click while it runs does not start another one.
+        Http::fake();
+        Tunnel::install();
+        Http::assertNothingSent();
+        $this->cleanInstaller();
+    }
+
+    public function test_a_failed_or_stuck_install_is_reported(): void
+    {
+        $this->pathWith();
+        $this->cleanInstaller();
+        @mkdir(storage_path('app/native-desktop-kit'), 0775, true);
+
+        file_put_contents(storage_path('app/native-desktop-kit/installer.json'), json_encode(['started_at' => time()]));
+        file_put_contents(storage_path('app/native-desktop-kit/installer.exit'), "1 \n");
+        $state = Tunnel::installState();
+        $this->assertSame('failed', $state['state']);
+        $this->assertStringContainsString('code 1', $state['error']);
+
+        file_put_contents(storage_path('app/native-desktop-kit/installer.exit'), '0');
+        $this->assertStringContainsString('not found', Tunnel::installState()['error']);
+
+        @unlink(storage_path('app/native-desktop-kit/installer.exit'));
+        file_put_contents(storage_path('app/native-desktop-kit/installer.json'), json_encode(['started_at' => time() - 1000]));
+        $this->assertSame('failed', Tunnel::installState()['state']);
+        $this->cleanInstaller();
+    }
+
+    public function test_once_the_program_exists_the_install_state_is_cleared(): void
+    {
+        $this->cleanInstaller();
+        file_put_contents(storage_path('app/native-desktop-kit/installer.json'), json_encode(['started_at' => time()]));
+        $this->fakeProgram('cloudflared');
+
+        $this->assertSame('idle', Tunnel::installState()['state']);
+        $this->assertFileDoesNotExist(storage_path('app/native-desktop-kit/installer.json'));
+    }
+
+    public function test_install_does_nothing_when_installed_and_explains_when_it_cannot(): void
+    {
+        $this->asDesktopApp();
+        $this->fakeProgram('cloudflared');
+        $this->assertTrue(Tunnel::install()['ok']);
+        Http::assertNothingSent();
+
+        @unlink($this->dir.'/cloudflared'); // the fake program lives on the test PATH
+        config(['native-desktop-kit.tunnel.binaries.cloudflared' => null, 'native-desktop-kit.tunnel.os' => 'Linux']);
+        $this->pathWith();
+        $result = Tunnel::install();
+        $this->assertFalse($result['ok']);
+        $this->assertStringContainsString('dpkg -i cloudflared.deb', $result['error']);
+    }
 }
