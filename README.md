@@ -16,15 +16,8 @@ Requires PHP 8.3+, Laravel 11–13, `nativephp/desktop` ^2.5.
 
 ## Install
 
-While the kit is private, point Composer at it (a sibling folder works well while developing; a private Git URL later):
-
-```json
-"repositories": [{ "type": "path", "url": "../native-desktop-kit" }],
-"require": { "limonhassan606/native-desktop-kit": "@dev" }
-```
-
 ```bash
-composer update limonhassan606/native-desktop-kit
+composer require limon/native-desktop-kit
 php artisan desktop:install        # config, NativeAppServiceProvider stub (if missing), composer hook, Electron patches
 php artisan native:install --publish   # NativePHP's own Electron project, then:
 php artisan desktop:patch

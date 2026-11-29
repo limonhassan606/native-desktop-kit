@@ -3,7 +3,7 @@
 // NativePHP re-mirrors that folder from vendor/ on `composer update` (native:install --publish), which would erase
 // our changes. This script is idempotent. Run it with `php artisan desktop:patch` (`desktop:install` also adds that to
 // composer.json's post-update-cmd, after native:install), or by hand from the project folder:
-//     node vendor/limonhassan606/native-desktop-kit/resources/electron/apply-overrides.mjs [--project=<path>]
+//     node vendor/limon/native-desktop-kit/resources/electron/apply-overrides.mjs [--project=<path>]
 //
 // Override 1 - runtime window icon: POST /api/window/icon {path} swaps the icon of every open window (title bar,
 // taskbar, sub-windows; dock on macOS) and new windows open with it (see Branding\NativeBranding).
