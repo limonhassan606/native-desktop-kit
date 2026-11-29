@@ -142,3 +142,7 @@ composer format
 - `exit("message")` exits with status **0** in PHP: use a helper that exits non-zero for errors.
 - Windows lets a second socket bind a taken port: test a port by connecting to it too.
 - Verify security claims against a real, unzipped production package, not the dev tree.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

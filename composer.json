@@ -2,7 +2,7 @@
     "name": "limonhassan606/native-desktop-kit",
     "description": "Everything a Laravel app needs around NativePHP Desktop: loaded only where it belongs (never on a web server), live window icon and title, tray, network access for other devices, QR codes without PHP extensions, and hosting packages.",
     "type": "library",
-    "license": "proprietary",
+    "license": "MIT",
     "keywords": ["laravel", "nativephp", "desktop", "electron"],
     "require": {
         "php": "^8.3",
