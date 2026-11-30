@@ -9,6 +9,7 @@
 // taskbar, sub-windows; dock on macOS) and new windows open with it (see Branding\NativeBranding).
 // Override 2 - windows the page opens itself (window.open: statements, print views...) get the current icon too.
 // Override 3 - keep running in the tray: closing the main window only hides it (see desktop.ts, Desktop::syncTray()).
+// Override 4 - one running instance: opening the app again brings the running one (also from the tray) to the front.
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -173,11 +174,57 @@ if (!marked(src, 'keep running in the tray')) {
     console.log(`${tag} Patched electron-plugin window.ts (close to tray).`);
 }
 
+// ---- Override 4: one running instance. Opening the app again (desktop shortcut, Start menu...) brings the running one to
+// the front - also when it only sits in the tray - instead of starting a second copy next to it.
+index = readFileSync(indexTarget, 'utf8');
+if (!marked(index, 'one running instance')) {
+    const fromClass = 'class NativePHP {';
+    const fromListeners = '    private addEventListeners(app: Electron.CrossProcessExports.App) {';
+    anchorsOrExit(index, 'index.ts (single instance)', [fromClass, fromListeners]);
+    index = index
+        .replace(
+            fromClass,
+            `// native-desktop-kit: one running instance - a second launch exits at once (before any window or splash screen);
+// the running app shows its window instead (see showRunningInstance).
+if (!app.requestSingleInstanceLock()) {
+    app.exit(0);
+}
+
+${fromClass}`,
+        )
+        .replace(
+            fromListeners,
+            `${fromListeners}
+        app.on('second-instance', () => this.showRunningInstance());
+`,
+        )
+        .replace(
+            fromListeners,
+            `    /** native-desktop-kit: bring the main window to the front, also when it is minimized or hidden in the tray. */
+    private showRunningInstance() {
+        const window = state.windows['main'] ?? Object.values(state.windows)[0];
+        if (!window || window.isDestroyed()) {
+            return;
+        }
+        if (window.isMinimized()) {
+            window.restore();
+        }
+        window.show();
+        window.focus();
+    }
+
+${fromListeners}`,
+        );
+    writeFileSync(indexTarget, index);
+    indexChanged = true;
+    console.log(`${tag} Patched electron-plugin index.ts (one running instance).`);
+}
+
 // ---- compile
 const built = existsSync(compiled) ? readFileSync(compiled, 'utf8') : '';
 const builtIndex = existsSync(indexCompiled) ? readFileSync(indexCompiled, 'utf8') : '';
 const builtDesktop = existsSync(desktopCompiled) ? readFileSync(desktopCompiled, 'utf8') : '';
-if (changed || indexChanged || desktopChanged || !built.includes("router.post('/icon'") || !builtIndex.includes('nativeImage') || !builtDesktop.includes('/behaviour')) {
+if (changed || indexChanged || desktopChanged || !built.includes("router.post('/icon'") || !builtIndex.includes('nativeImage') || !builtIndex.includes('showRunningInstance') || !builtDesktop.includes('/behaviour')) {
     if (!existsSync(join(root, 'node_modules'))) {
         console.log(`${tag} Electron dependencies are not installed yet; run \`php artisan native:install\`, then this script again.`);
         process.exit(0);
@@ -190,7 +237,7 @@ if (changed || indexChanged || desktopChanged || !built.includes("router.post('/
     }
     if (
         !existsSync(compiled) || !readFileSync(compiled, 'utf8').includes("router.post('/icon'") ||
-        !existsSync(indexCompiled) || !readFileSync(indexCompiled, 'utf8').includes('nativeImage') ||
+        !existsSync(indexCompiled) || !readFileSync(indexCompiled, 'utf8').includes('nativeImage') || !readFileSync(indexCompiled, 'utf8').includes('showRunningInstance') ||
         !existsSync(desktopCompiled) || !readFileSync(desktopCompiled, 'utf8').includes('/behaviour')
     ) {
         console.error(`${tag} The Electron plugin did not compile with the overrides.`);
