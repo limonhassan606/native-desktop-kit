@@ -11,7 +11,7 @@ use Symfony\Component\Process\Process;
  */
 class PatchScriptTest extends TestCase
 {
-    private const FILES = ['index.ts', 'server/api.ts', 'server/api/window.ts'];
+    private const FILES = ['index.ts', 'server/api.ts', 'server/api/window.ts', 'server/php.ts'];
 
     private string $project;
 
@@ -80,6 +80,27 @@ class PatchScriptTest extends TestCase
         $this->assertStringContainsString('native-desktop-kit: windows the page opens', $this->read('index.ts'));
         $this->assertStringContainsString('desktopRoutes', $this->read('server/api.ts'));
         $this->assertFileEquals(dirname(__DIR__).'/resources/electron/desktop.ts', "{$this->project}/nativephp/electron/electron-plugin/src/server/api/desktop.ts");
+    }
+
+    public function test_it_rebuilds_the_views_only_for_a_new_build(): void
+    {
+        $this->assertSame(0, $this->applyPatches()->getExitCode());
+
+        $php = $this->read('server/php.ts');
+        $this->assertStringContainsString("['--except=views']", $php);
+        $this->assertStringContainsString("store.set('views_cached_build', build)", $php);
+        $this->assertStringContainsString('reject(new Error(`The PHP server stopped', $php); // no endless wait
+    }
+
+    public function test_it_quits_with_a_message_when_startup_leaves_no_window(): void
+    {
+        $this->assertSame(0, $this->applyPatches()->getExitCode());
+
+        $index = $this->read('index.ts');
+        $this->assertStringContainsString('native-desktop-kit: startup check', $index);
+        $this->assertStringContainsString('.then(() => this.checkStarted())', $index);
+        $this->assertStringContainsString('dialog.showErrorBox', $index);
+        $this->assertStringContainsString('this.quitting ? app.relaunch() : this.showRunningInstance()', $index);
     }
 
     public function test_running_it_again_changes_nothing(): void

@@ -10,6 +10,9 @@
 // Override 2 - windows the page opens itself (window.open: statements, print views...) get the current icon too.
 // Override 3 - keep running in the tray: closing the main window only hides it (see desktop.ts, Desktop::syncTray()).
 // Override 4 - one running instance: opening the app again brings the running one (also from the tray) to the front.
+// Override 5 - faster start: compiled views are only rebuilt after an install or update, not on every launch.
+// Override 6 - startup check: an app that ends up with no window says so and quits, instead of staying hidden and
+// blocking every later launch; opening it again while it is still closing starts it once it has gone.
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -220,11 +223,95 @@ ${fromListeners}`,
     console.log(`${tag} Patched electron-plugin index.ts (one running instance).`);
 }
 
+// ---- Override 5: faster start. NativePHP runs `artisan optimize` before every launch. The config cache has to be rebuilt
+// (it holds this launch's port and secret), but compiled views stay in userData, and rebuilding them is most of the wait.
+const phpTarget = join(apiDir, 'php.ts');
+const phpCompiled = join(root, 'electron-plugin', 'dist', 'server', 'php.js');
+let phpTs = readFileSync(phpTarget, 'utf8');
+let phpChanged = false;
+
+if (!marked(phpTs, 'faster start')) {
+    const fromOptimize = "const result = callPhpSync(['artisan', 'optimize'], phpOptions, phpIniSettings);";
+    const fromStored = "store.set('optimized_version', app.getVersion());";
+    const fromExit = 'console.log(`PHP server exited with code ${code}`);';
+    anchorsOrExit(phpTs, 'server/php.ts', [fromOptimize, fromStored, fromExit]);
+
+    phpTs = phpTs
+        .replace(
+            fromOptimize,
+            `// native-desktop-kit: faster start - rebuild the views only when the installed build changed (its .env, or the
+        // bundle of a secure build, is written anew by every build, also when the version number stays the same).
+        const buildFile = join(appPath, runningSecureBuild() ? 'build/__nativephp_app_bundle' : '.env');
+        const build = \`\${app.getVersion()}:\${existsSync(buildFile) ? statSync(buildFile).mtimeMs : 0}\`;
+        const except = store.get('views_cached_build') === build ? ['--except=views'] : [];
+        const result = callPhpSync(['artisan', 'optimize', ...except], phpOptions, phpIniSettings);`,
+        )
+        .replace(fromStored, `${fromStored}\n            store.set('views_cached_build', build);`)
+        // A server that dies before it has started would otherwise leave the launch waiting for ever.
+        .replace(fromExit, `${fromExit}\n            reject(new Error(\`The PHP server stopped with code \${code}.\`));`);
+    writeFileSync(phpTarget, phpTs);
+    phpChanged = true;
+    console.log(`${tag} Patched electron-plugin server/php.ts (faster start).`);
+}
+
+// ---- Override 6: startup check. Startup errors are only logged, so a launch that fails leaves a process without a window
+// that holds the single-instance lock: from then on opening the app seems to do nothing.
+index = readFileSync(indexTarget, 'utf8');
+if (!marked(index, 'startup check')) {
+    const fromImport = "import state from './server/state.js';";
+    const fromStart = 'this.bootstrapApp(app);';
+    const fromBooted = "await notifyLaravel('booted');";
+    const fromSecond = "app.on('second-instance', () => this.showRunningInstance());";
+    const fromListeners = '    private addEventListeners(app: Electron.CrossProcessExports.App) {';
+    anchorsOrExit(index, 'index.ts (startup check)', [fromImport, fromStart, fromBooted, fromSecond, fromListeners]);
+
+    index = index
+        .replace(fromImport, `${fromImport}\nimport { dialog } from 'electron';\nimport { join as joinPath } from 'path';`)
+        .replace(
+            fromStart,
+            `// native-desktop-kit: startup check - whatever happens, do not stay running without a window.
+        this.bootstrapApp(app)
+            .then(() => this.checkStarted())
+            .catch((error) => {
+                console.error(error);
+                this.checkStarted(String(error?.message ?? error));
+            });`,
+        )
+        .replace(
+            fromBooted,
+            `const watchdog = setTimeout(() => this.checkStarted('It took too long to open its window.'), 120_000);
+        ${fromBooted}
+        clearTimeout(watchdog);`,
+        )
+        // Opened again while still closing: start afresh once this process has gone.
+        .replace(fromSecond, "app.on('second-instance', () => (this.quitting ? app.relaunch() : this.showRunningInstance()));")
+        .replace(
+            fromListeners,
+            `    /** native-desktop-kit: startup check - say what happened and quit when startup left no window (or menu bar). */
+    private checkStarted(reason = 'No window was opened.') {
+        if (this.quitting || Object.keys(state.windows).length > 0 || state.activeMenuBar) {
+            return;
+        }
+        dialog.showErrorBox(
+            \`\${app.getName()} could not start\`,
+            \`\${reason}\\n\\nPlease open it again. If this keeps happening, send this file to support:\\n\${joinPath(app.getPath('userData'), 'storage', 'logs', 'laravel.log')}\`,
+        );
+        app.quit();
+    }
+
+${fromListeners}`,
+        );
+    writeFileSync(indexTarget, index);
+    indexChanged = true;
+    console.log(`${tag} Patched electron-plugin index.ts (startup check).`);
+}
+
 // ---- compile
 const built = existsSync(compiled) ? readFileSync(compiled, 'utf8') : '';
+const builtPhp = existsSync(phpCompiled) ? readFileSync(phpCompiled, 'utf8') : '';
 const builtIndex = existsSync(indexCompiled) ? readFileSync(indexCompiled, 'utf8') : '';
 const builtDesktop = existsSync(desktopCompiled) ? readFileSync(desktopCompiled, 'utf8') : '';
-if (changed || indexChanged || desktopChanged || !built.includes("router.post('/icon'") || !builtIndex.includes('nativeImage') || !builtIndex.includes('showRunningInstance') || !builtDesktop.includes('/behaviour')) {
+if (changed || indexChanged || desktopChanged || phpChanged || !builtPhp.includes('views_cached_build') || !builtIndex.includes('checkStarted') || !built.includes("router.post('/icon'") || !builtIndex.includes('nativeImage') || !builtIndex.includes('showRunningInstance') || !builtDesktop.includes('/behaviour')) {
     if (!existsSync(join(root, 'node_modules'))) {
         console.log(`${tag} Electron dependencies are not installed yet; run \`php artisan native:install\`, then this script again.`);
         process.exit(0);
@@ -238,7 +325,8 @@ if (changed || indexChanged || desktopChanged || !built.includes("router.post('/
     if (
         !existsSync(compiled) || !readFileSync(compiled, 'utf8').includes("router.post('/icon'") ||
         !existsSync(indexCompiled) || !readFileSync(indexCompiled, 'utf8').includes('nativeImage') || !readFileSync(indexCompiled, 'utf8').includes('showRunningInstance') ||
-        !existsSync(desktopCompiled) || !readFileSync(desktopCompiled, 'utf8').includes('/behaviour')
+        !existsSync(desktopCompiled) || !readFileSync(desktopCompiled, 'utf8').includes('/behaviour') ||
+        !existsSync(phpCompiled) || !readFileSync(phpCompiled, 'utf8').includes('views_cached_build') || !readFileSync(indexCompiled, 'utf8').includes('checkStarted')
     ) {
         console.error(`${tag} The Electron plugin did not compile with the overrides.`);
         process.exit(1);

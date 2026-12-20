@@ -90,6 +90,9 @@ NativePHP re-mirrors its Electron project on `composer update`, which would eras
 1. `POST /api/window/icon`: swap the icon of every open window; new windows open with it.
 2. Windows opened by the page (`window.open`) get the current icon.
 3. Close-to-tray: `POST /api/desktop/behaviour`, `/api/desktop/refresh-tray`.
+4. One running instance: opening the app again brings the running window to the front.
+5. Faster start: compiled views are rebuilt only after an install or update, not on every launch.
+6. Startup check: if startup ends without a window (or menu bar), a message is shown and the app quits, instead of staying hidden and blocking later launches. An app that is meant to start with a tray icon only needs a window, which may be hidden.
 
 The patches edit specific lines of NativePHP's source. If a release moves them the script **stops with an error** instead of silently skipping, and `tests/PatchScriptTest.php` runs it against the pristine files of the installed `nativephp/desktop`, so a bump is checked before an app is.
 
