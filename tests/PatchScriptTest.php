@@ -34,6 +34,10 @@ class PatchScriptTest extends TestCase
             @mkdir(dirname($dest), 0777, true);
             copy("$vendor/$file", $dest);
         }
+        @mkdir("{$this->project}/nativephp/electron/src/main", 0777, true);
+        foreach (['index.js', 'splash.js'] as $file) {
+            copy(dirname($vendor, 2)."/src/main/$file", "{$this->project}/nativephp/electron/src/main/$file");
+        }
     }
 
     protected function tearDown(): void
@@ -101,6 +105,23 @@ class PatchScriptTest extends TestCase
         $this->assertStringContainsString('.then(() => this.checkStarted())', $index);
         $this->assertStringContainsString('dialog.showErrorBox', $index);
         $this->assertStringContainsString('this.quitting ? app.relaunch() : this.showRunningInstance()', $index);
+    }
+
+    public function test_the_loading_screen_can_draw_and_stays_until_a_window_shows(): void
+    {
+        $this->assertSame(0, $this->applyPatches()->getExitCode());
+
+        $php = $this->read('server/php.ts');
+        $this->assertStringContainsString("await runPhp(['artisan', 'optimize'", $php);
+        $this->assertStringContainsString("await runPhp(['artisan', 'migrate'", $php);
+
+        $main = (string) file_get_contents("{$this->project}/nativephp/electron/src/main/index.js");
+        $this->assertStringContainsString("window.once('show'", $main);
+        $this->assertStringNotContainsString('did-navigate', $main);
+
+        $splash = (string) file_get_contents("{$this->project}/nativephp/electron/src/main/splash.js");
+        $this->assertStringContainsString("path.join(baseDir, 'public/splash.html')", $splash);
+        $this->assertStringNotContainsString('alwaysOnTop: true', $splash);
     }
 
     public function test_running_it_again_changes_nothing(): void

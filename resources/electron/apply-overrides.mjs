@@ -13,6 +13,8 @@
 // Override 5 - faster start: compiled views are only rebuilt after an install or update, not on every launch.
 // Override 6 - startup check: an app that ends up with no window says so and quits, instead of staying hidden and
 // blocking every later launch; opening it again while it is still closing starts it once it has gone.
+// Override 7 and 8 - loading screen: startup no longer freezes the app, and NativePHP's splash window (public/splash.html)
+// stays until the first window is on screen without covering messages.
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -306,12 +308,99 @@ ${fromListeners}`,
     console.log(`${tag} Patched electron-plugin index.ts (startup check).`);
 }
 
+// ---- Override 7: loading screen, part 1. NativePHP runs optimize and migrate synchronously, which freezes the app: a
+// loading screen cannot draw until they are done, and Windows marks its window "not responding".
+phpTs = readFileSync(phpTarget, 'utf8');
+if (!marked(phpTs, 'loading screen')) {
+    const fromSync = 'function callPhpSync(args, options, phpIniSettings = {}) {';
+    const fromOptimize = "callPhpSync(['artisan', 'optimize', ...except], phpOptions, phpIniSettings);";
+    const fromMigrate = "callPhpSync(['artisan', 'migrate', '--force'], phpOptions, phpIniSettings);";
+    anchorsOrExit(phpTs, 'server/php.ts (loading screen)', [fromSync, fromOptimize, fromMigrate]);
+
+    phpTs = phpTs
+        .replace(fromOptimize, () => "await runPhp(['artisan', 'optimize', ...except], phpOptions, phpIniSettings);")
+        .replace(fromMigrate, () => "await runPhp(['artisan', 'migrate', '--force'], phpOptions, phpIniSettings);")
+        .replace(
+            fromSync,
+            () => [
+                '/** native-desktop-kit: loading screen - run PHP to the end without freezing the app. */',
+                'function runPhp(args, options, phpIniSettings = {}): Promise<{ status: number | null; stderr: string }> {',
+                '    return new Promise((resolve) => {',
+                '        const child = callPhp(args, options, phpIniSettings);',
+                "        let stderr = '';",
+                '        child.stdout.resume(); // unread output would fill the pipe and stall PHP',
+                "        child.stderr.on('data', (data) => (stderr += data));",
+                "        child.on('error', (error) => resolve({ status: null, stderr: error.message }));",
+                "        child.on('close', (status) => resolve({ status, stderr }));",
+                '    });',
+                '}',
+                '',
+                fromSync,
+            ].join('\n'),
+        );
+    writeFileSync(phpTarget, phpTs);
+    phpChanged = true;
+    console.log(`${tag} Patched electron-plugin server/php.ts (start without freezing).`);
+}
+
+// ---- Override 8: loading screen, part 2 (NativePHP's own splash window in src/main, built by native:build).
+const mainTarget = join(root, 'src', 'main', 'index.js');
+const splashTarget = join(root, 'src', 'main', 'splash.js');
+if (existsSync(mainTarget) && existsSync(splashTarget)) {
+    let main = readFileSync(mainTarget, 'utf8').replace(/\r\n/g, '\n');
+    if (!marked(main, 'loading screen')) {
+        const fromNavigate = [
+            "        window.webContents.on('did-navigate', (evt, url) => {",
+            "            if (url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost')) {",
+            '                if (splashWindow) {',
+            '                    splashWindow.close();',
+            '                    splashWindow = null;',
+            '                }',
+            '            }',
+            '        });',
+        ].join('\n');
+        anchorsOrExit(main, 'src/main/index.js', [fromNavigate]);
+        main = main.replace(fromNavigate, () =>
+            [
+                '        // native-desktop-kit: loading screen - stay until a window is really on screen, not only navigating.',
+                "        window.once('show', () => {",
+                '            if (splashWindow && !splashWindow.isDestroyed()) {',
+                '                splashWindow.close();',
+                '            }',
+                '            splashWindow = null;',
+                '        });',
+            ].join('\n'),
+        );
+        writeFileSync(mainTarget, main);
+        console.log(`${tag} Patched src/main/index.js (loading screen stays until the window shows).`);
+    }
+
+    let splash = readFileSync(splashTarget, 'utf8').replace(/\r\n/g, '\n');
+    if (!marked(splash, 'loading screen')) {
+        const fromEnabled = "const enabled = getEnvConfig(baseDir, 'NATIVEPHP_SPLASH_ENABLED', 'false') === 'true';";
+        const fromTop = '        alwaysOnTop: true,\n';
+        anchorsOrExit(splash, 'src/main/splash.js', [fromEnabled, fromTop]);
+        splash = splash
+            .replace(fromEnabled, () =>
+                [
+                    '// native-desktop-kit: loading screen - on as soon as the app has public/splash.html (NATIVEPHP_SPLASH_ENABLED=false turns it off).',
+                    "    const present = fs.existsSync(path.join(baseDir, 'public/splash.html'));",
+                    "    const enabled = getEnvConfig(baseDir, 'NATIVEPHP_SPLASH_ENABLED', present ? 'true' : 'false') === 'true';",
+                ].join('\n'),
+            )
+            // Not above everything else: it would hide error and welcome messages.
+            .replace(fromTop, () => '');
+        writeFileSync(splashTarget, splash);
+        console.log(`${tag} Patched src/main/splash.js (on when public/splash.html exists).`);
+    }
+}
+
 // ---- compile
 const built = existsSync(compiled) ? readFileSync(compiled, 'utf8') : '';
 const builtPhp = existsSync(phpCompiled) ? readFileSync(phpCompiled, 'utf8') : '';
 const builtIndex = existsSync(indexCompiled) ? readFileSync(indexCompiled, 'utf8') : '';
 const builtDesktop = existsSync(desktopCompiled) ? readFileSync(desktopCompiled, 'utf8') : '';
-if (changed || indexChanged || desktopChanged || phpChanged || !builtPhp.includes('views_cached_build') || !builtIndex.includes('checkStarted') || !built.includes("router.post('/icon'") || !builtIndex.includes('nativeImage') || !builtIndex.includes('showRunningInstance') || !builtDesktop.includes('/behaviour')) {
+if (changed || indexChanged || desktopChanged || phpChanged || !builtPhp.includes('views_cached_build') || !builtPhp.includes('runPhp') || !builtIndex.includes('checkStarted') || !built.includes("router.post('/icon'") || !builtIndex.includes('nativeImage') || !builtIndex.includes('showRunningInstance') || !builtDesktop.includes('/behaviour')) {
     if (!existsSync(join(root, 'node_modules'))) {
         console.log(`${tag} Electron dependencies are not installed yet; run \`php artisan native:install\`, then this script again.`);
         process.exit(0);
@@ -326,7 +415,7 @@ if (changed || indexChanged || desktopChanged || phpChanged || !builtPhp.include
         !existsSync(compiled) || !readFileSync(compiled, 'utf8').includes("router.post('/icon'") ||
         !existsSync(indexCompiled) || !readFileSync(indexCompiled, 'utf8').includes('nativeImage') || !readFileSync(indexCompiled, 'utf8').includes('showRunningInstance') ||
         !existsSync(desktopCompiled) || !readFileSync(desktopCompiled, 'utf8').includes('/behaviour') ||
-        !existsSync(phpCompiled) || !readFileSync(phpCompiled, 'utf8').includes('views_cached_build') || !readFileSync(indexCompiled, 'utf8').includes('checkStarted')
+        !existsSync(phpCompiled) || !readFileSync(phpCompiled, 'utf8').includes('views_cached_build') || !readFileSync(indexCompiled, 'utf8').includes('checkStarted') || !readFileSync(phpCompiled, 'utf8').includes('runPhp')
     ) {
         console.error(`${tag} The Electron plugin did not compile with the overrides.`);
         process.exit(1);

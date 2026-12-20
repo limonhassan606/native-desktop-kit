@@ -93,6 +93,7 @@ NativePHP re-mirrors its Electron project on `composer update`, which would eras
 4. One running instance: opening the app again brings the running window to the front.
 5. Faster start: compiled views are rebuilt only after an install or update, not on every launch.
 6. Startup check: if startup ends without a window (or menu bar), a message is shown and the app quits, instead of staying hidden and blocking later launches. An app that is meant to start with a tray icon only needs a window, which may be hidden.
+7. Loading screen: add `public/splash.html` (self-contained; its `<title>` is the window title) and it is shown until the first window is on screen. Startup work no longer freezes the app, so the page draws at once. `NATIVEPHP_SPLASH_ENABLED=false` turns it off.
 
 The patches edit specific lines of NativePHP's source. If a release moves them the script **stops with an error** instead of silently skipping, and `tests/PatchScriptTest.php` runs it against the pristine files of the installed `nativephp/desktop`, so a bump is checked before an app is.
 
